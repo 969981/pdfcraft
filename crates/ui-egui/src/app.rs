@@ -335,6 +335,20 @@ impl PdfCraftApp {
             flatten_fill_sign_on_save: false,
             ask_to_lock_signatures: true,
             placed_signatures: Default::default(),
+            managed_windows: false,
+            #[cfg(target_os = "linux")]
+            document_windows_blocked: false,
+            document_window_count: 1,
+            open_document_window_count: 1,
+            window_close_requested: false,
+            window_close_ready: false,
+            detach_request: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_open_requests: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            window_open_paths: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_changes: Vec::new(),
             pending_lock: None,
             lock_answered: None,
             fill_text_size: fill_sign::TEXT_SIZE,
@@ -469,6 +483,8 @@ impl PdfCraftApp {
             last_copied_image: None,
             last_copied_file: None,
             clipboard,
+            #[cfg(target_os = "linux")]
+            wayland_clipboard: false,
             page_props_draft: None,
             delete_pages_draft: None,
             form_preview: false,
@@ -737,14 +753,19 @@ impl eframe::App for PdfCraftApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
-        embed::before_ui(ui.ctx(), frame);
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            embed::before_ui(ui.ctx(), frame);
+        }
         #[cfg(target_arch = "wasm32")]
         let _ = frame;
         self.begin_ui();
         // The native file panels the host's file service asked for, over this window.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(panels) = self.file_panels.as_mut() {
-            panels.pump_with(&mut self.dialogs, Some(&*frame));
+            // eframe's Frame holds the original window's handle. A detached window must
+            // not attach its file picker to that window, which may already be hidden.
+            let parent = (ui.ctx().viewport_id() == egui::ViewportId::ROOT).then_some(&*frame);
+            panels.pump_with(&mut self.dialogs, parent);
         }
         let ctx = ui.ctx().clone();
         self.guarded_frame(&ctx, |app| app.ui_unguarded(ui));

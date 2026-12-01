@@ -1,6 +1,6 @@
 use super::PdfCraftApp;
 
-use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::shell::embed;
 
 impl PdfCraftApp {
@@ -9,20 +9,26 @@ impl PdfCraftApp {
     /// command states and host. eframe calls the hook once per frame, before the first pass, so
     /// a second pass of the same frame runs on what this call set and fires nothing twice.
     pub(super) fn prepare_raw_input(&mut self, ctx: &egui::Context, _raw: &mut egui::RawInput) {
-        self.set_title_bar_choice(ctx, self.title_bar_choice);
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            self.set_title_bar_choice(ctx, self.title_bar_choice);
+        }
         self.control_before_input(ctx);
         embed::before_input(ctx, |output| {
-            for fired in &output.fired {
-                self.run_fired(ctx, fired);
-            }
-            for declined in &output.declined {
-                self.run_declined(declined);
-            }
+            self.handle_frame_output(ctx, output);
             self.sync_host_locale();
             let commands = crate::commands::catalog::command_input(self, ctx);
             FrameInput::new(self.root_env(ctx)).commands(commands).host(self.host.clone())
         });
         self.last_frame_active = self.active_ids().map(|(_, id)| id);
+    }
+
+    pub(crate) fn handle_frame_output(&mut self, ctx: &egui::Context, output: FrameOutput) {
+        for fired in &output.fired {
+            self.run_fired(ctx, fired);
+        }
+        for declined in &output.declined {
+            self.run_declined(declined);
+        }
     }
 
     fn sync_host_locale(&mut self) {

@@ -101,6 +101,7 @@ mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod script_dialog;
 mod state;
+pub mod tab_windows;
 mod tools;
 mod workflows;
 
@@ -454,6 +455,8 @@ pub struct PdfCraftApp {
     /// Open documents' files, watched for changes on disk.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) watch: craft::platform::watch::FileWatch<DocId>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_changes: Vec<craft::platform::watch::Changed<DocId>>,
     // PLAN: assumed Option<DocId>, the document whose changed file waits to be reloaded (pdf-shell-w14).
     /// A document whose changed file waits to be reloaded.
     #[cfg(not(target_arch = "wasm32"))]
@@ -654,6 +657,9 @@ pub struct PdfCraftApp {
     pub last_copied_file: Option<(String, Vec<u8>)>,
     /// The clipboard every copy and paste goes through.
     pub(crate) clipboard: craft::platform::clipboard::Clipboard,
+    /// The active native backend uses the focused Wayland seat for clipboard transfers.
+    #[cfg(target_os = "linux")]
+    pub(crate) wayland_clipboard: bool,
     /// Page Properties: which pages, and the tab order they have.
     pub page_props_draft: Option<PagePropsDraft>,
     /// Delete pages: the document and pages the confirmation dialog would delete.
@@ -667,6 +673,21 @@ pub struct PdfCraftApp {
     pub(crate) recovered: Vec<craft::platform::autosave::RecoveryEntry>,
     /// When each document is due for its next autosave.
     pub(crate) autosave: craft::platform::autosave::Autosave,
+    /// A native host keeps the shared engine alive while document windows come and go.
+    pub(crate) managed_windows: bool,
+    /// The compositor cannot currently create a native document window over the root.
+    #[cfg(target_os = "linux")]
+    pub(crate) document_windows_blocked: bool,
+    pub(crate) document_window_count: usize,
+    /// Currently open windows; the hidden event-loop window still reserves detach capacity.
+    pub(crate) open_document_window_count: usize,
+    pub(crate) window_close_requested: bool,
+    pub(crate) window_close_ready: bool,
+    pub(crate) detach_request: Option<(u64, Option<egui::Pos2>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) window_open_requests: Vec<tab_windows::WindowOpenRequest>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) window_open_paths: tab_windows::PendingWindowPaths,
     /// Recovered documents whose path came from a recovery sidecar and no save has confirmed
     /// yet: their first Save asks where, starting at that path, instead of writing it (#3923).
     recovered_paths: std::collections::HashSet<DocId>,
