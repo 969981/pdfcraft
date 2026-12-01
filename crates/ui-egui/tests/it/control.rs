@@ -991,13 +991,13 @@ fn german_preferences_and_search_keep_command_ids() {
     let combo = selector["widgets"].as_array().unwrap().iter().find(|w| w["role"] == "ComboBox").expect("language selector");
     click_center(&mut h, &c, combo);
     ok(&mut h, &c, "ui.click", json!({ "label": "English" }));
-    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["language"], "en");
-    let selector = ok(&mut h, &c, "ui.inspect", json!({ "query": "English" }));
-    let combo = selector["widgets"].as_array().unwrap().iter().find(|w| w["role"] == "ComboBox").expect("language selector");
-    click_center(&mut h, &c, combo);
-    ok(&mut h, &c, "ui.click", json!({ "label": "Deutsch" }));
-    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["language"], "de");
+    // Preferences is staged: the pick waits for OK, and OK saves it.
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["language"], "de", "the pick waits for OK");
     ok(&mut h, &c, "ui.click", json!({ "label": "OK" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["language"], "en", "OK saves the pick");
+    // Back to German for the palette checks below.
+    ok(&mut h, &c, "ui.set", json!({ "key": "language", "value": "de" }));
+    h.run_steps(2);
     for query in ["Dokument teilen", "Split document", "page.split"] {
         ok(&mut h, &c, "ui.command", json!({ "id": "view.palette" }));
         ok(&mut h, &c, "ui.type", json!({ "text": query }));
@@ -1087,16 +1087,16 @@ fn preferences_menu_and_shortcut_allow_switching_interface_languages() {
     h.run_steps(2);
     h.get_by(menu_row(preferences)).click();
     h.run_steps(2);
-    for (current, next, code) in [("日本語", "English", "en"), ("English", "Українська", "uk"), ("Українська", "日本語", "ja")]
-    {
+    for (current, next) in [("日本語", "English"), ("English", "Українська"), ("Українська", "日本語")] {
         let selector = ok(&mut h, &c, "ui.inspect", json!({ "query": current }));
         let combo = selector["widgets"].as_array().unwrap().iter().find(|w| w["role"] == "ComboBox").expect("language selector");
         click_center(&mut h, &c, combo);
         scroll_list_to(&mut h, next);
         ok(&mut h, &c, "ui.click", json!({ "label": next }));
-        assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["language"], code);
+        // Preferences is staged: the next pass finds the selector by this pick, and OK takes the last one.
     }
     ok(&mut h, &c, "ui.click", json!({ "label": "OK" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["language"], "ja");
     ok(&mut h, &c, "ui.key", json!({ "key": ",", "modifiers": {"command": true} }));
     let prefs = ok(&mut h, &c, "ui.inspect", json!({ "query": "表示言語" }));
     assert!(prefs["count"].as_u64().unwrap() > 0, "{prefs}");
