@@ -209,7 +209,7 @@ pub(crate) struct ScriptSetup<'a> {
 
 /// Create a restricted temporary Boa context and convert initialization failures into script outcomes.
 fn run_here(script: &str, event: &Event, doc: &DocInfo, fields: Arc<Vec<FieldState>>, setup: ScriptSetup<'_>, limits: Limits) -> Outcome {
-    match Context::builder().host_hooks(std::rc::Rc::new(NoCodeFromStrings)).build() {
+    match super::jobs::build_context(std::rc::Rc::new(NoCodeFromStrings)) {
         Ok(mut ctx) => run_in_context(&mut ctx, script, event, doc, fields, setup, limits),
         Err(e) => Outcome { rc: true, error: Some(format!("the script engine could not start: {e}")), ..Default::default() },
     }
@@ -281,6 +281,7 @@ pub(crate) fn run_in_context(
     }));
     let mut out = Outcome { rc: true, value: event.value.clone(), change: event.change.clone(), ..Default::default() };
     let mut doc_errors: Vec<(usize, String)> = setup.skipped.iter().map(|(i, why)| (*i, doc_error(*i, why))).collect();
+    super::jobs::reset_jobs(ctx);
     let result = (|| -> JsResult<()> {
         if setup.initialize {
             install(ctx)?;
@@ -299,26 +300,53 @@ pub(crate) fn run_in_context(
         // An initializer that throws or reaches a VM limit must not block later scripts.
         // Definitions it made before the error stay available to field scripts (#3940).
         for &(i, d) in setup.doc_scripts {
-            if let Err(e) = ctx.eval(Source::from_bytes(d)) {
+            let step = ctx.eval(Source::from_bytes(d)).and_then(|_| super::jobs::drain_jobs(ctx));
+            if let Err(e) = step {
                 doc_errors.push((i, doc_error(i, &e)));
+                super::jobs::reset_jobs(ctx);
             }
         }
+        let sync_rc = |ctx: &mut Context, out: &mut Outcome, read_accessor: bool| {
+            if let Some(rc) = super::host::rc_data(&ev) {
+                out.rc = rc;
+            } else if read_accessor && let Ok(rc) = ev.get(js_string!("rc"), ctx) {
+                out.rc = rc.to_boolean();
+            }
+        };
+        let drain_step = |ctx: &mut Context, out: &mut Outcome, rc_read: bool| -> JsResult<()> {
+            let res = super::jobs::run_pending_jobs(ctx);
+            sync_rc(ctx, out, res.is_err() && !rc_read);
+            res
+        };
         let r = match &setup.call {
             Some(f) => f.call(&JsValue::undefined(), &[], ctx)?,
             None => ctx.eval(Source::from_bytes(script))?,
         };
+        drain_step(ctx, &mut out, false)?;
         if !r.is_undefined() {
             out.result = Some(text(&r, ctx)?);
+            drain_step(ctx, &mut out, false)?;
         }
-        let rc = ev.get(js_string!("rc"), ctx)?;
-        out.rc = rc.to_boolean();
-        let v = ev.get(js_string!("value"), ctx)?;
-        out.value = text(&v, ctx)?;
+        out.rc = ev.get(js_string!("rc"), ctx)?.to_boolean();
+        drain_step(ctx, &mut out, true)?;
+        out.value = match super::jobs::settled_text(ctx, &ev, js_string!("value")) {
+            Ok(value) => value,
+            Err(err) => {
+                sync_rc(ctx, &mut out, false);
+                return Err(err);
+            }
+        };
         out.value_set = value_store.get(js_string!("set"), ctx)?.to_boolean();
+        drain_step(ctx, &mut out, true)?;
         let c = ev.get(js_string!("change"), ctx)?;
         out.change = text(&c, ctx)?;
+        drain_step(ctx, &mut out, true)?;
+        if let Some(err) = super::jobs::take_unhandled_rejection(ctx) {
+            return Err(err);
+        }
         Ok(())
     })();
+    super::jobs::reset_jobs(ctx);
     if let Err(e) = result {
         out.execution_refused = matches!(e.as_engine(), Some(boa_engine::error::EngineError::RuntimeLimit(_)));
         out.error = Some(e.to_string());

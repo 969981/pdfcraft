@@ -2993,3 +2993,270 @@ fn set_items_and_set_action_change_the_field() {
         assert!(out.error.as_deref().is_some_and(|e| e.contains(expected)), "{script}: {out:?}");
     }
 }
+
+/// Queued `async`/`await` continuations and `.then` microtasks drain before the run's outcome is
+/// collected, in both one-off runs and retained document sessions (#8722).
+#[test]
+fn async_await_and_promise_then_run_before_outcome_is_collected() {
+    let event = Event::doc("Console");
+    let out = go(
+        "async function fill() { getField('qty').value = '1'; await null; getField('total').value = '2'; } \
+         fill(); \
+         Promise.resolve().then(function () { console.println('done'); });",
+        &event,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.changed.iter().find(|f| f.name == "qty").map(|f| f.value.as_slice()), Some(&["1".to_string()][..]));
+    assert_eq!(out.changed.iter().find(|f| f.name == "total").map(|f| f.value.as_slice()), Some(&["2".to_string()][..]));
+    assert_eq!(out.console, ["done"]);
+
+    let mut session = crate::session::ScriptSession::default();
+    let job = crate::session::Job {
+        script: "async function step() { await null; getField('qty').value = ready ? 'ok' : 'missing'; } step();".into(),
+        event,
+        doc: doc(),
+        fields: Arc::new(fields()),
+        doc_scripts: vec!["var ready = false; Promise.resolve().then(function () { ready = true; });".into()],
+        calculations: Vec::new(),
+        timer: None,
+    };
+    let out = session.run(job, &[]);
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.changed.iter().find(|f| f.name == "qty").map(|f| f.value.as_slice()), Some(&["ok".to_string()][..]));
+}
+
+/// An unhandled promise rejection fails the run with its reason, while a handled one succeeds and
+/// neither leaks into later jobs of a retained session.
+#[test]
+fn unhandled_promise_rejection_reports_an_error_while_handled_rejection_does_not() {
+    let event = Event::doc("Console");
+    let handled = go("Promise.reject('boom').catch(function (e) { console.println(e); });", &event);
+    assert_eq!(handled.error, None, "{handled:?}");
+    assert_eq!(handled.console, ["boom"]);
+
+    let mut session = crate::session::ScriptSession::default();
+    let make_job = |script: &str| crate::session::Job {
+        script: script.into(),
+        event: event.clone(),
+        doc: doc(),
+        fields: Arc::new(fields()),
+        doc_scripts: Vec::new(),
+        calculations: Vec::new(),
+        timer: None,
+    };
+    let rejected = session.run(make_job("async function fail() { throw new Error('boom'); } fail();"), &[]);
+    assert!(rejected.error.as_deref().is_some_and(|e| e.contains("unhandled promise rejection") && e.contains("boom")), "{rejected:?}");
+
+    let next = session.run(make_job("1 + 1"), &[]);
+    assert_eq!(next.error, None, "{next:?}");
+    assert_eq!(next.result.as_deref(), Some("2"));
+}
+
+/// An unbounded microtask chain hits the promise job cap and a synchronous throw clears pending
+/// microtasks, leaving the retained session clean for subsequent jobs.
+#[test]
+fn infinite_promise_microtask_chain_and_sync_throw_do_not_hang_or_leak() {
+    let event = Event::doc("Console");
+    let mut session = crate::session::ScriptSession::default();
+    let make_job = |script: &str| crate::session::Job {
+        script: script.into(),
+        event: event.clone(),
+        doc: doc(),
+        fields: Arc::new(fields()),
+        doc_scripts: Vec::new(),
+        calculations: Vec::new(),
+        timer: None,
+    };
+
+    let spun = session.run(make_job("function spin() { Promise.resolve().then(spin); } spin();"), &[]);
+    assert!(spun.error.as_deref().is_some_and(|e| e.contains("promise job limit")), "{spun:?}");
+
+    let threw = session.run(make_job("Promise.resolve().then(function () { leaked = true; }); throw new Error('sync');"), &[]);
+    assert!(threw.error.as_deref().is_some_and(|e| e.contains("sync")), "{threw:?}");
+
+    let clean = session.run(make_job("typeof leaked"), &[]);
+    assert_eq!(clean.error, None, "{clean:?}");
+    assert_eq!(clean.result.as_deref(), Some("undefined"));
+}
+
+/// Handling up to 64 rejected promises succeeds, while overflowing the rejection tracker fails the
+/// run even if the tracked 64 promises later attach handlers.
+#[test]
+fn unhandled_promise_rejection_tracking_overflow_reports_an_error() {
+    let event = Event::doc("Console");
+    let ok =
+        go("var ps = []; for (var i = 0; i < 64; i++) ps.push(Promise.reject(i)); for (var i = 0; i < 64; i++) ps[i].catch(function () {});", &event);
+    assert_eq!(ok.error, None, "{ok:?}");
+
+    let overflow =
+        go("var ps = []; for (var i = 0; i < 65; i++) ps.push(Promise.reject(i)); for (var i = 0; i < 64; i++) ps[i].catch(function () {});", &event);
+    assert!(overflow.error.as_deref().is_some_and(|e| e.contains("rejection tracking limit")), "{overflow:?}");
+}
+
+/// Nested `calculateNow()` drains its own microtasks with its own calculation event, discards
+/// jobs from a failed calculation rollback without dropping outer jobs, and refuses `openDoc`.
+#[test]
+fn calculate_now_isolates_microtask_events_rollbacks_and_open_doc_requests() {
+    let calculations = vec![
+        (0, "Promise.resolve().then(function () { event.value = 'calc-async'; });".into()),
+        (
+            1,
+            "getField('qty').value = '99'; Promise.resolve().then(function () { getField('zip').value = '99999'; }); throw new Error('bad-calc');"
+                .into(),
+        ),
+        (2, "Promise.resolve().then(function () { app.openDoc('other.pdf'); });".into()),
+    ];
+    let state = Arc::new(vec![
+        FieldState::new("good", FieldType::Text, vec![]),
+        FieldState::new("bad", FieldType::Text, vec![]),
+        FieldState::new("opener", FieldType::Text, vec![]),
+        FieldState::new("qty", FieldType::Text, vec!["4".into()]),
+        FieldState::new("zip", FieldType::Text, vec!["02134".into()]),
+    ]);
+    let mut event = Event::doc("Mouse Up");
+    event.kind = "Button".into();
+    let outcome = run_shared_calculations(
+        "Promise.resolve().then(function () { event.value = 'outer-async'; console.println('after:' + getField('good').value); }); calculateNow();",
+        &event,
+        &doc(),
+        state,
+        &[],
+        &calculations,
+        Limits::default(),
+    );
+    assert_eq!(outcome.error, None, "{outcome:?}");
+    assert_eq!(outcome.value, "outer-async");
+    assert_eq!(outcome.changed.iter().find(|f| f.name == "good").unwrap().value, ["calc-async"]);
+    assert!(outcome.changed.iter().all(|f| f.name != "qty" && f.name != "zip"), "{outcome:?}");
+    assert!(outcome.requests.is_empty(), "{outcome:?}");
+    assert!(outcome.console.iter().any(|line| line == "after:calc-async"), "{outcome:?}");
+    assert!(outcome.console.iter().any(|line| line.contains("other.pdf")), "{outcome:?}");
+}
+
+/// Microtasks queued while coercing the script result and `event.value` / `event.change` drain
+/// once before host effects are collected, without re-running `toString()` hooks.
+#[test]
+fn outcome_coercion_microtasks_run_once_and_flush_effects() {
+    let mut event = Event::field("Validate", "qty", "4");
+    event.kind = "Field".into();
+    let out = go(
+        "var rCalls = 0, vCalls = 0; \
+         event.value = { toString: function () { vCalls += 1; Promise.resolve().then(function () { console.println('from-value'); }); return 'v:' + vCalls; } }; \
+         ({ toString: function () { rCalls += 1; Promise.resolve().then(function () { console.println('from-result'); }); return 'r:' + rCalls; } });",
+        &event,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.result.as_deref(), Some("r:1"));
+    assert_eq!(out.value, "v:1");
+    assert_eq!(out.console, ["from-result", "from-value"]);
+}
+
+/// Unhandled promise rejections surface as the run's error without throwing away `event.rc`,
+/// `event.value`, or `event.change` set by the script, and result conversion microtasks update
+/// `event` fields while calling each `toString()` once.
+#[test]
+fn unhandled_rejection_keeps_event_decisions_and_result_microtasks_apply_to_event() {
+    let mut keystroke = Event::field("Keystroke", "qty", "4");
+    keystroke.kind = "Field".into();
+    let rejected = go("event.rc = false; event.value = 'kept'; event.change = 'x'; Promise.reject('boom');", &keystroke);
+    assert!(rejected.error.as_deref().is_some_and(|e| e.contains("unhandled promise rejection")), "{rejected:?}");
+    assert!(!rejected.rc, "{rejected:?}");
+    assert_eq!(rejected.value, "kept");
+    assert!(rejected.value_set, "{rejected:?}");
+    assert_eq!(rejected.change, "x");
+
+    let converted = go(
+        "var calls = 0; \
+         ({ toString: function () { calls += 1; Promise.resolve().then(function () { event.rc = false; event.value = '9'; }); return 'res:' + calls; } });",
+        &keystroke,
+    );
+    assert_eq!(converted.error, None, "{converted:?}");
+    assert_eq!(converted.result.as_deref(), Some("res:1"));
+    assert!(!converted.rc, "{converted:?}");
+    assert_eq!(converted.value, "9");
+}
+
+/// Catching an outer rejected promise inside `calculateNow()` removes it from the outer scope, and
+/// `calculateNow()` honors `event.rc = false` set either in an `rc` getter callback or from a
+/// `value.toString()` callback without running `toString()` twice.
+#[test]
+fn calculate_now_clears_handled_outer_rejections_and_honors_late_rc_gates() {
+    let calculations = vec![
+        (0, "p.catch(function () {}); event.value = 'ok';".into()),
+        (
+            1,
+            "var seen = 0; event.value = { toString: function () { seen += 1; Promise.resolve().then(function () { event.rc = false; console.println('seen:' + seen); }); return 'bad'; } };"
+                .into(),
+        ),
+        (2, "Object.defineProperty(event, 'rc', { get: function () { Promise.resolve().then(function () { console.println('rc-getter-job'); }); return false; } }); event.value = 'skipped';".into()),
+    ];
+    let state = Arc::new(vec![
+        FieldState::new("a", FieldType::Text, vec![]),
+        FieldState::new("b", FieldType::Text, vec!["orig-b".into()]),
+        FieldState::new("c", FieldType::Text, vec!["orig-c".into()]),
+    ]);
+    let outcome = run_shared_calculations(
+        "var p = Promise.reject('later'); calculateNow();",
+        &Event::doc("Console"),
+        &doc(),
+        state,
+        &[],
+        &calculations,
+        Limits::default(),
+    );
+    assert_eq!(outcome.error, None, "{outcome:?}");
+    assert_eq!(outcome.changed.iter().find(|f| f.name == "a").unwrap().value, ["ok"]);
+    assert!(outcome.changed.iter().all(|f| f.name != "b" && f.name != "c"), "{outcome:?}");
+    assert_eq!(outcome.console, ["seen:1", "rc-getter-job"]);
+}
+
+/// Job-limit failures keep `event.rc = false`, an `rc` getter mutating `event.value` takes effect
+/// cleanly, and an `rc` getter returning `true` inside `calculateNow()` drains its queued jobs
+/// without running the getter twice.
+#[test]
+fn rc_getters_and_job_limit_errors_preserve_outcome_state() {
+    let mut keystroke = Event::field("Keystroke", "qty", "4");
+    keystroke.kind = "Field".into();
+    let limited = go("event.rc = false; function spin() { Promise.resolve().then(spin); } spin();", &keystroke);
+    assert!(limited.error.as_deref().is_some_and(|e| e.contains("promise job limit")), "{limited:?}");
+    assert!(!limited.rc, "{limited:?}");
+
+    let mutated = go(
+        "var calls = 0; Object.defineProperty(event, 'rc', { get: function () { calls += 1; event.value = '9'; return true; } }); void 0;",
+        &keystroke,
+    );
+    assert_eq!(mutated.error, None, "{mutated:?}");
+    assert!(mutated.rc, "{mutated:?}");
+    assert_eq!(mutated.value, "9");
+    assert!(mutated.value_set, "{mutated:?}");
+
+    let calculations = vec![(
+        0,
+        "var reads = 0; Object.defineProperty(event, 'rc', { get: function () { reads += 1; var n = reads; Promise.resolve().then(function () { getField('log').value = 'reads:' + n; }); return true; } }); event.value = 'calc';"
+            .into(),
+    )];
+    let state = Arc::new(vec![FieldState::new("a", FieldType::Text, vec![]), FieldState::new("log", FieldType::Text, vec![])]);
+    let calc_out = run_shared_calculations("calculateNow();", &Event::doc("Console"), &doc(), state, &[], &calculations, Limits::default());
+    assert_eq!(calc_out.error, None, "{calc_out:?}");
+    assert_eq!(calc_out.changed.iter().find(|f| f.name == "a").unwrap().value, ["calc"]);
+    assert_eq!(calc_out.changed.iter().find(|f| f.name == "log").unwrap().value, ["reads:1"]);
+
+    // A conversion job that replaces `event.value` wins, and the first object converts once.
+    let replaced = "var n = 0; event.value = { toString: function () { n += 1; Promise.resolve().then(function () { event.value = 'final'; }); return 'initial'; } };";
+    let calc_out = run_shared_calculations(
+        "calculateNow();",
+        &Event::doc("Console"),
+        &doc(),
+        Arc::new(vec![FieldState::new("a", FieldType::Text, vec![])]),
+        &[],
+        &[(0, replaced.into())],
+        Limits::default(),
+    );
+    assert_eq!(calc_out.error, None, "{calc_out:?}");
+    assert_eq!(calc_out.changed.iter().find(|f| f.name == "a").unwrap().value, ["final"]);
+    let mut event = Event::field("Validate", "qty", "4");
+    event.kind = "Field".into();
+    let out = go(&format!("{replaced} void 0;"), &event);
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "final");
+}
