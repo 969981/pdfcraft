@@ -14,6 +14,15 @@ fn close_root_window(ctx: &egui::Context) {
 }
 
 impl PdfCraftApp {
+    pub(crate) fn close_current_window(&mut self, ctx: &egui::Context) {
+        if self.managed_windows {
+            self.window_close_requested = true;
+            ctx.request_repaint();
+        } else {
+            close_root_window(ctx);
+        }
+    }
+
     /// Close a tab, asking first if it has unsaved changes. A document under OCR review stays
     /// open until the review is accepted or rejected.
     pub fn request_close_tab(&mut self, ctx: &egui::Context, index: usize) {
@@ -155,13 +164,18 @@ impl PdfCraftApp {
     /// Returns false while the save/discard/cancel questions need a decision, or while an OCR
     /// review is still to be accepted or rejected.
     pub(crate) fn request_quit(&mut self, ctx: &egui::Context) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.managed_windows {
+            crate::tab_windows::request_application_quit(ctx);
+            return false;
+        }
         if self.hold_for_any_ocr_review() {
             ctx.request_repaint();
             return false;
         }
         let dirty = self.dirty_documents();
         if dirty.is_empty() {
-            close_root_window(ctx);
+            self.close_current_window(ctx);
             return true;
         }
         // A second quit while the quit is asking leaves the question as it is, as a second close of the window does.
@@ -357,7 +371,7 @@ impl PdfCraftApp {
         // Keep the completed quit until the window closes: settings still need the session saved
         // before the guard closed its documents.
         if finished && self.close_guard.as_ref().is_some_and(|guard| guard.scope() == CloseScope::Quit) {
-            close_root_window(ctx);
+            self.close_current_window(ctx);
             return;
         }
         let Some(guard) = self.close_guard.take() else { return };
