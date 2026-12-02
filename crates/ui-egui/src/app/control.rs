@@ -321,6 +321,7 @@ impl PdfCraftApp {
                 }
             }
             ("notice", Some(v)) => v.notice_dismissed = value == "off",
+            ("embedded", _) => self.embedded = value == "true" || value == "on" || value == "1",
             ("quick", _) => {
                 // `--quick select|hand|note|freetext|highlight|underline|strikeout|ink|line|arrow|square|circle`
                 self.quick_tool = match value {
