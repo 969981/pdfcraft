@@ -296,6 +296,8 @@ pub struct ParaSpec {
     pub space_above: Option<f64>,
     pub space_below: Option<f64>,
     pub text_indent: Option<f64>,
+    pub orphans: Option<u32>,
+    pub widows: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -309,6 +311,10 @@ pub struct Para {
     pub space_above: f64,
     pub space_below: f64,
     pub text_indent: f64,
+    /// The fewest lines a page or column break leaves above it (`orphans`); 0 and 1 allow any break.
+    pub orphans: u32,
+    /// The fewest lines a break carries below it (`widows`); 0 and 1 allow any break.
+    pub widows: u32,
 }
 
 impl Para {
@@ -322,6 +328,8 @@ impl Para {
             space_above: spec.space_above.unwrap_or(self.space_above),
             space_below: spec.space_below.unwrap_or(self.space_below),
             text_indent: spec.text_indent.unwrap_or(self.text_indent),
+            orphans: spec.orphans.unwrap_or(self.orphans),
+            widows: spec.widows.unwrap_or(self.widows),
         }
     }
 }
@@ -365,8 +373,7 @@ pub struct Common {
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub anchor: Anchor,
-    /// Quarter turns counter-clockwise about the anchor (`rotate`), 0 to 3. Only a draw placed by
-    /// position is turned.
+    /// Quarter turns counter-clockwise about the anchor (`rotate`), 0 to 3. Only a draw is turned.
     pub rotate: u8,
     pub w: Option<f64>,
     pub h: Option<f64>,
@@ -545,8 +552,44 @@ pub struct Subform {
     pub set: bool,
     /// Tables: the width of each column.
     pub column_widths: Vec<f64>,
-    /// `<overflow leader="…">`: the named child (a header row) is repeated after a page break.
+    /// `<overflow leader="…">` / `<break overflowLeader="…">`: the subforms (by name or `#id`,
+    /// separated by spaces) that open each part after an overflow break. `Some("")` stops the
+    /// subform inheriting its container's; `None` inherits it (XFA 3.3 pp. 322-325).
     pub overflow_leader: Option<String>,
+    /// `<overflow trailer="…">` / `<break overflowTrailer="…">`: as [`Self::overflow_leader`], for
+    /// the subforms that close each part before an overflow break.
+    pub overflow_trailer: Option<String>,
+    /// `<bookend leader="…">` / `<break bookendLeader="…">`: laid out as the subform's first
+    /// content (XFA 3.3 pp. 317-318).
+    pub bookend_leader: Option<String>,
+    /// `<bookend trailer="…">` / `<break bookendTrailer="…">`: laid out as its last content.
+    pub bookend_trailer: Option<String>,
+    /// The subform has an `<occur>` element ([`Self::occur`] is otherwise its default).
+    pub occur_given: bool,
+    /// The subforms of its `<proto>` elements: never laid out where they are, but leaders and
+    /// trailers can name them.
+    pub protos: Vec<Node>,
+    /// How `breakBefore` moves on, when [`Self::break_before_page`] is set.
+    pub break_before_mode: BreakMode,
+    /// How `breakAfter` moves on, when [`Self::break_after_page`] is set.
+    pub break_after_mode: BreakMode,
+}
+
+/// How a `breakBefore` or `breakAfter` moves on (XFA 3.3, "Break to Empty pageArea or
+/// contentArea", pp. 361-362).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BreakMode {
+    /// `targetType="contentArea"`: to the next (or the named) content area, which on a page with
+    /// several is the next column, rather than to a new page.
+    pub content_area: bool,
+    /// `startNew="1"`: a new page or content area even when the current one is empty or already
+    /// the target.
+    pub start_new: bool,
+    /// `leader="…"`: a subform laid out round the break (XFA 3.3 pp. 314-317, 363-365), by name
+    /// or `#id`. The legacy `<break>` has none.
+    pub leader: Option<String>,
+    /// `trailer="…"`.
+    pub trailer: Option<String>,
 }
 
 /// A positioned group without a box of its own.
@@ -859,6 +902,9 @@ pub struct PageArea {
     pub height: f64,
     /// Where flowed content goes, in order.
     pub content: Vec<Rect>,
+    /// The `name` and `id` of each content area, in step with [`Self::content`], for breaks that
+    /// target one.
+    pub content_names: Vec<(Option<String>, Option<String>)>,
     /// Draws and fields printed on every page that uses this master.
     pub items: Vec<Node>,
     /// How many pages may use this master (`None`: unbounded).
