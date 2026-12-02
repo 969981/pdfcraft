@@ -429,17 +429,17 @@ impl PdfCraftApp {
                             {
                                 self.views[i].document_changed(ctx, &info);
                             }
-                            self.handle_js(
-                                ctx,
-                                id,
-                                JsOutput {
-                                    alerts: Vec::new(),
-                                    console: out.console,
-                                    requests: out.requests,
-                                    errors: out.error.into_iter().chain(out.doc_errors).collect(),
-                                    doc_errors: Vec::new(),
-                                },
-                            );
+                            let mut out = JsOutput {
+                                alerts: Vec::new(),
+                                console: out.console,
+                                requests: out.requests,
+                                errors: out.error.into_iter().chain(out.doc_errors).collect(),
+                                doc_errors: Vec::new(),
+                            };
+                            // What the click's changes set off (calculations, validations) is part of the same
+                            // click, after it: one failure notice for both.
+                            self.append_set_off_output(id, &mut out);
+                            self.handle_js(ctx, id, out);
                         }
                         Err(e) => self.notify(e.to_string()),
                     }
