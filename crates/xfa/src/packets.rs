@@ -10,12 +10,14 @@ pub(crate) const MAX_XDP: usize = 64 << 20;
 /// Most bytes all filter stages of all packets may decode together.
 const MAX_DECODE_WORK: usize = 4 * MAX_XDP;
 
-/// Most bytes of a template [`crate::parse`] takes, and of the text [`read_packets`] returns. A
-/// UTF-16 packet within [`MAX_XDP`] grows by at most half going over to UTF-8 (a two-byte unit
-/// becomes at most three bytes; a four-byte pair stays four), so it fits. Other text can grow
+/// Most bytes of a template [`crate::parse`] takes, and of the text [`read_packets`] and
+/// [`decode`] return. A UTF-16 packet within [`MAX_XDP`] grows by at most half going over to UTF-8
+/// (a two-byte unit becomes at most three bytes; a four-byte pair stays four). Other text can grow
 /// more: each byte of a packet that isn't valid UTF-8 may become a three-byte replacement
-/// character, and the packets of an array are joined by newlines. `read_packets` holds what it
-/// assembles to this limit too, so a template the reader returns always parses.
+/// character, each bare `&` becomes the five bytes of `&amp;` (see [`repair_ampersands`]), and the
+/// packets of an array are joined by newlines. So a packet within `MAX_XDP` need not fit: the
+/// repair stops once its text would pass this limit, and `read_packets` holds what it assembles to
+/// it too, so a template the reader returns always parses.
 pub(crate) const MAX_TEMPLATE_TEXT: usize = MAX_XDP / 2 * 3;
 
 /// `Err` once the XDP text assembled so far, `len` bytes, is past [`MAX_TEMPLATE_TEXT`].
@@ -66,8 +68,17 @@ fn utf16(bytes: &[u8], from: fn([u8; 2]) -> u16) -> Option<String> {
 /// A packet's text and how it was encoded, when it decodes without loss: UTF-8 or UTF-16,
 /// told apart by a byte order mark or (without one) by how `<` is written. `None` for
 /// anything else (invalid UTF-8, a legacy encoding, a broken surrogate), which can be read
-/// only approximately and so must not be written back.
-pub fn decode(bytes: &[u8]) -> Option<(String, Encoding)> {
+/// only approximately and so must not be written back. A bare `&` is escaped on the way in, so
+/// the text is XML and what is written back is too; `Err` when that takes it past
+/// [`MAX_TEMPLATE_TEXT`].
+pub fn decode(bytes: &[u8]) -> Result<Option<(String, Encoding)>, XfaError> {
+    match decode_exactly(bytes) {
+        Some((text, encoding)) => Ok(Some((repair_ampersands(text, MAX_TEMPLATE_TEXT)?, encoding))),
+        None => Ok(None),
+    }
+}
+
+fn decode_exactly(bytes: &[u8]) -> Option<(String, Encoding)> {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes).map(|t| (t, Encoding::Utf16Le { bom: true })),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes).map(|t| (t, Encoding::Utf16Be { bom: true })),
@@ -105,8 +116,9 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
 }
 
 /// A packet's text for reading: exact when it decodes, else UTF-8 with replacement characters.
+/// Bare ampersands are left for the caller to repair.
 fn to_text(bytes: &[u8]) -> String {
-    if let Some((text, _)) = decode(bytes) {
+    if let Some((text, _)) = decode_exactly(bytes) {
         return text;
     }
     let lossy16 = |rest: &[u8], from: fn([u8; 2]) -> u16| -> String {
@@ -185,6 +197,70 @@ pub(crate) fn has_signature(doc: &Document) -> bool {
     false
 }
 
+/// A packet whose text has a bare `&` ("Humanitarian & Compassionate" in a filled form's data) is not well-formed XML,
+/// though Adobe's own reader takes it: such a `&` becomes `&amp;`, leaving CDATA, comments and processing
+/// instructions as they are.
+/// `Err` as soon as the repaired text would pass `limit` bytes, before it is built.
+pub(crate) fn repair_ampersands(text: String, limit: usize) -> Result<String, XfaError> {
+    // only the five predefined entities and numeric references are references; anything else is text
+    let valid_reference = |rest: &str| -> bool {
+        // the `;` must come within the longest name (32), so a text full of `&` is not searched to its end each time
+        let Some(end) = rest.bytes().take(33).position(|b| b == b';').filter(|e| *e > 1) else { return false };
+        let name = &rest[1..end];
+        match name.strip_prefix('#') {
+            Some(num) => {
+                // XML takes a lowercase `x` only, and a code point that is a legal `Char`
+                let (digits, radix) = num.strip_prefix('x').map_or((num, 10), |hex| (hex, 16));
+                let code = if digits.chars().all(|c| c.is_digit(radix)) { u32::from_str_radix(digits, radix).ok() } else { None };
+                code.and_then(char::from_u32)
+                    .is_some_and(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..))
+            }
+            None => matches!(name, "lt" | "gt" | "amp" | "quot" | "apos"),
+        }
+    };
+    if !text.contains('&') {
+        return Ok(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text.as_str();
+    let mut changed = false;
+    while let Some(at) = rest.find(['&', '<']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(inner) = rest.strip_prefix("<![CDATA[") {
+            let len = inner.find("]]>").map_or(rest.len(), |e| e + "<![CDATA[".len() + 3);
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+        } else if rest.starts_with("<!--") {
+            let len = rest.find("-->").map_or(rest.len(), |e| e + 3);
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+        } else if rest.starts_with("<?") {
+            // a processing instruction, where a literal `&` is legal
+            let len = rest.find("?>").map_or(rest.len(), |e| e + 2);
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+        } else if rest.starts_with('&') {
+            if valid_reference(rest) {
+                out.push('&');
+            } else {
+                // the text built so far, this `&amp;` and what is left: the repaired text is at least this long
+                if out.len() + "&amp;".len() + rest.len() - 1 > limit {
+                    return Err(XfaError::TooLarge(format!("escaping the bare ampersands of the XFA packets takes them past {limit} bytes")));
+                }
+                out.push_str("&amp;");
+                changed = true;
+            }
+            rest = &rest[1..];
+        } else {
+            out.push('<');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    Ok(if changed { out } else { text })
+}
+
 /// Read the XFA packets, if the document has any.
 pub fn read_packets(doc: &Document) -> Result<Option<Packets>, XfaError> {
     let Some(root) = doc.root() else { return Ok(None) };
@@ -219,7 +295,7 @@ pub fn read_packets(doc: &Document) -> Result<Option<Packets>, XfaError> {
         if total > MAX_XDP {
             return Err(XfaError::TooLarge("the XFA packets are larger than 64 MB".into()));
         }
-        Ok(Some(to_text(&bytes)))
+        Ok(Some(repair_ampersands(to_text(&bytes), MAX_TEMPLATE_TEXT)?))
     };
     let mut xdp = String::new();
     match &*xfa {
@@ -257,4 +333,47 @@ pub fn read_packets(doc: &Document) -> Result<Option<Packets>, XfaError> {
         xdp.clear();
     }
     Ok(Some(Packets { xdp, needs_rendering: needs_rendering.unwrap_or(false), has_fields }))
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::{MAX_TEMPLATE_TEXT, repair_ampersands};
+
+    fn repair(text: &str) -> String {
+        repair_ampersands(text.into(), MAX_TEMPLATE_TEXT).unwrap()
+    }
+
+    #[test]
+    fn a_bare_ampersand_is_escaped_and_the_rest_is_left_alone() {
+        assert_eq!(repair("<a>Humanitarian & Compassionate</a>"), "<a>Humanitarian &amp; Compassionate</a>");
+        assert_eq!(repair("<a>x &amp; y &#xD; &#10; &lt;</a>"), "<a>x &amp; y &#xD; &#10; &lt;</a>");
+        assert_eq!(repair("<a><![CDATA[ a & b ]]> c & d <!-- e & f --></a>"), "<a><![CDATA[ a & b ]]> c &amp; d <!-- e & f --></a>");
+        assert_eq!(repair("<a>AT&T; R&D, &, & &nbsp; &quot;</a>"), "<a>AT&amp;T; R&amp;D, &amp;, &amp; &amp;nbsp; &quot;</a>");
+        assert_eq!(repair("<a>&#38; &#x26; &amp;</a>"), "<a>&#38; &#x26; &amp;</a>");
+        assert_eq!(repair("no entities"), "no entities");
+        // references XML refuses are text: a capital X, a character XML forbids, digits that are not
+        assert_eq!(
+            repair("<a>&#X26; &#0; &#xFFFE; &#xD800; &#x110000; &#x+26; &#1a;</a>"),
+            "<a>&amp;#X26; &amp;#0; &amp;#xFFFE; &amp;#xD800; &amp;#x110000; &amp;#x+26; &amp;#1a;</a>"
+        );
+        assert_eq!(repair("<a>&#9; &#x10FFFF; &#xe9; &#233;</a>"), "<a>&#9; &#x10FFFF; &#xe9; &#233;</a>");
+        // an unterminated CDATA section or comment runs to the end and stays as it is
+        assert_eq!(repair("<a><![CDATA[ a & b"), "<a><![CDATA[ a & b");
+        assert_eq!(repair("<a><!-- a & b"), "<a><!-- a & b");
+        // a processing instruction may hold a literal `&`
+        assert_eq!(repair("<?xml version=\"1.0\"?><a><?app a & b ?> c & d</a>"), "<?xml version=\"1.0\"?><a><?app a & b ?> c &amp; d</a>");
+        assert_eq!(repair("<a><?app a & b"), "<a><?app a & b");
+    }
+
+    #[test]
+    fn the_repair_stops_once_its_text_would_pass_the_limit() {
+        assert_eq!(repair_ampersands("&&&&".into(), 20).unwrap(), "&amp;&amp;&amp;&amp;");
+        assert!(matches!(repair_ampersands("&&&&".into(), 19), Err(crate::XfaError::TooLarge(_))));
+        // text past the limit with nothing to repair is the caller's to check
+        assert_eq!(repair_ampersands("&amp;".into(), 1).unwrap(), "&amp;");
+        // decode holds the repair to MAX_TEMPLATE_TEXT, and fails at the first `&` that passes it
+        let mut bulk = vec![b'x'; MAX_TEMPLATE_TEXT - 3];
+        bulk[0] = b'&';
+        assert!(matches!(super::decode(&bulk), Err(crate::XfaError::TooLarge(_))));
+    }
 }
