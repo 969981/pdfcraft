@@ -524,6 +524,10 @@ pub(super) fn selection_bar(
         session.actions_dismissed = None;
         return false;
     };
+    // Switched by the `view.selection_bar` command (a hotbar button or the command palette).
+    if !crate::commands::selection_bar_on() {
+        return false;
+    }
     if session.actions_dismissed == Some(selection) {
         return false;
     }
