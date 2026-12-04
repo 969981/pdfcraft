@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  mirror:
+  sync-source:
     if: github.repository == '969981/pdfcraft' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -33,7 +33,7 @@ jobs:
           ref: main
           fetch-depth: 0
           fetch-tags: true
-      - name: Sync upstream main and mirror releases
+      - name: Sync upstream main
         shell: bash
         run: |
           set -euo pipefail
@@ -47,6 +47,42 @@ jobs:
           if [ "$(git rev-parse HEAD)" != "$(git rev-parse refs/remotes/origin/main)" ]; then
             git push origin HEAD:refs/heads/main
           fi
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          source, target = os.environ['UPSTREAM'], os.environ['TARGET']
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          def releases(repo):
+              return [r for page in json.loads(run('gh', 'api', '--paginate', '--slurp', f'repos/{repo}/releases?per_page=100')) for r in page]
+          sha = run('git','rev-parse','refs/remotes/upstream/main')
+          snapshot = f'upstream-source-{sha[:12]}'
+          tags = {r['tag_name'] for r in releases(source) if not r['draft']}
+          refs = {ref: oid for oid, ref in (line.split() for line in run('git', 'ls-remote', '--tags', 'upstream').splitlines())}
+          if not any(refs.get(f'refs/tags/{tag}^{{}}', refs.get(f'refs/tags/{tag}')) == sha for tag in tags):
+              if not any(r['tag_name'] == snapshot for r in releases(target)):
+                  run('gh','release','create','--repo',target,'--target',sha,'--prerelease','--latest=false','--title',f'Upstream source {sha[:12]}','--notes',f'Source-only snapshot of https://github.com/{source}/commit/{sha}. No locally built installers.','--',snapshot)
+          PY
+
+  mirror-releases:
+    if: github.repository == '969981/pdfcraft' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UPSTREAM: storytold/pdfcraft
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Mirror upstream releases independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/$UPSTREAM.git"
           python3 - <<'PY'
           import hashlib, json, os, pathlib, subprocess, tempfile
 
@@ -71,7 +107,6 @@ jobs:
               selected += [r for r in upstream if (r['published_at'] or r['created_at']) >= since or r['tag_name'] in local]
           selected = list({r['id']: r for r in selected}.values())
           selected.sort(key=lambda r: r['published_at'] or r['created_at'])
-          official_commits = set()
           for release in selected:
               tag = release['tag_name']
               ref = f'refs/tags/{tag}'
@@ -84,7 +119,6 @@ jobs:
               if existing_tag and existing_tag.split()[0] != remote_sha:
                   raise RuntimeError(f'Local tag diverged: {tag}; refusing force push')
               run('git', 'fetch', '--no-tags', 'upstream', f'{ref}:{ref}')
-              official_commits.add(run('git', 'rev-parse', f'{ref}^{{commit}}'))
               if not existing_tag:
                   run('git', 'push', 'origin', f'{ref}:{ref}')
               fields = {k: release.get(k) for k in ('name','body','tag_name','prerelease')}
@@ -129,9 +163,4 @@ jobs:
                               gh('api','--method','DELETE',f'repos/{target}/releases/assets/{a["id"]}')
                   gh('release','edit','--repo',target,'--draft=false',f'--prerelease={str(release["prerelease"]).lower()}','--title',title,'--notes-file',str(notes),'--',tag)
                   print(f'Mirrored release: {tag}')
-          # Publish a source-only prerelease for upstream main commits without an official package.
-          sha = run('git','rev-parse','refs/remotes/upstream/main')
-          snapshot = f'upstream-source-{sha[:12]}'
-          if sha not in official_commits and snapshot not in local:
-              gh('release','create','--repo',target,'--target',sha,'--prerelease','--latest=false','--title',f'Upstream source {sha[:12]}','--notes',f'Source-only snapshot of https://github.com/{source}/commit/{sha}. No locally built installers.','--',snapshot)
           PY
