@@ -120,7 +120,12 @@ jobs:
                   raise RuntimeError(f'Local tag diverged: {tag}; refusing force push')
               run('git', 'fetch', '--no-tags', 'upstream', f'{ref}:{ref}')
               if not existing_tag:
-                  run('git', 'push', 'origin', f'{ref}:{ref}')
+                  push = subprocess.run(['git', 'push', 'origin', f'{ref}:{ref}'], text=True, capture_output=True)
+                  if push.returncode:
+                      if release['prerelease'] and 'remote rejected' in push.stderr and 'without `workflows` permission' in push.stderr:
+                          print(f'::warning::Skipped release {tag}: GitHub refused to push the original upstream tag without Workflows permission.')
+                          continue
+                      raise RuntimeError(f'Tag push failed for {tag}: {push.stderr.strip()}')
               fields = {k: release.get(k) for k in ('name','body','tag_name','prerelease')}
               fields['assets'] = [{k: a.get(k) for k in ('id','name','size','updated_at','digest','label')} for a in release['assets']]
               fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
